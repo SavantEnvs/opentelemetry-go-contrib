@@ -1,0 +1,52 @@
+// mayhem/harness_xray.go.src — native testing.F harness for the AWS X-Ray
+// propagator's header parser (propagators/aws/xray/propagator.go:extract — the
+// "X-Amzn-Trace-Id: Root=...;Parent=...;Sampled=..." trace-context header
+// parser).
+//
+// WHY a staged standalone mini-module (netnew §6 Go / port-go): the real
+// go.opentelemetry.io/contrib repo is a multi-module monorepo, and the aws
+// propagator module drags in go.opentelemetry.io/otel/sdk and its closure through
+// go.mod. The header parser itself (extract + parseTraceID + parseTraceFlag +
+// indexOf), though, needs only go.opentelemetry.io/otel/trace (+ propagation for
+// the Propagator methods). So mayhem/build.sh copies ONLY
+// propagators/aws/xray/propagator.go (verbatim) into a fresh, standalone Go module
+// at _mayhem_harness/xray and points go-118-fuzz-build there. That isolates the
+// fuzz + KAT builds from the sdk closure entirely — the mini-module's only deps
+// are go.opentelemetry.io/otel(+/trace) and the go-118-fuzz-build /testing shim.
+//
+// Declared `package xray` (the copied file's package) so it can call the private
+// extract() directly. Byte-in, NO file I/O (netnew §3): the fuzzer's bytes become
+// the header string; starter seeds are Mayhem's job via the Mayhemfile testsuite:
+// directive.
+package xray
+
+import "testing"
+
+// FuzzXRayExtract drives extract() with an arbitrary X-Amzn-Trace-Id header value
+// and exercises every accessor on any SpanContext it produces. It must never
+// panic on any input — including malformed Root/Parent/Sampled parts, truncated
+// trace IDs, bad hex, and empty input.
+func FuzzXRayExtract(f *testing.F) {
+	// Representative header values across valid / malformed / edge shapes
+	// (lifted from propagator_test.go).
+	f.Add("Root=1-abcdef12-1234567890abcdef12345678;Parent=1234567890abcdef;Sampled=1")
+	f.Add("Root=1-abcdef12-1234567890abcdef12345678;Parent=1234567890abcdef;Sampled=0")
+	f.Add("Root=1-abcdef12-1234567890abcdef12345678;Parent=1234567890abcdef;Sampled=?")
+	f.Add("Root=1-abc-123;Parent=1234567890abcdef;Sampled=1")
+	f.Add("Root=1abcdef121234567890abcdef12345678;Parent=1234567890abcdef;Sampled=1")
+	f.Add("Root=2-abcdef12-1234567890abcdef12345678;Parent=1234567890abcdef;Sampled=1")
+	f.Add("Root=1-abcdef12-1234567890abcdef12345678;Parent=bad-spanid;Sampled=1")
+	f.Add("Root=1-abcdef12-1234567890abcdef12345678;BrokenKeyValue;Sampled=1")
+	f.Add("")
+
+	f.Fuzz(func(t *testing.T, data string) {
+		sc, err := extract(data)
+		// Accessors must be panic-free regardless of the parse outcome.
+		_ = sc.TraceID()
+		_ = sc.SpanID()
+		_ = sc.TraceFlags()
+		_ = sc.IsValid()
+		_ = sc.IsSampled()
+		_ = err
+	})
+}

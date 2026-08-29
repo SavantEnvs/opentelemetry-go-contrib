@@ -1,0 +1,62 @@
+// mayhem/kat_main.go.src — dynamically-linked known-answer probe for the AWS
+// X-Ray propagator's header parser. `import "C"` (cgo) forces a DYNAMICALLY
+// LINKED binary so the gate's LD_PRELOAD sabotage shim can neuter it; a
+// statically-linked Go test binary would be immune and give a false-green oracle
+// — exactly the trap netnew §4 warns about with `go test` alone.
+//
+// Staged by mayhem/build.sh into _mayhem_harness/xray/kat/main.go, it imports the
+// staged `xray` package (a verbatim copy of propagators/aws/xray/propagator.go)
+// and runs Propagator.Extract() over fixed X-Amzn-Trace-Id header values through
+// the REAL parser, printing the decoded SpanContext fields in a fixed, greppable
+// format for mayhem/test.sh to assert. Every expected value below is lifted from
+// upstream's own propagator_test.go golden cases.
+package main
+
+// #include <stdint.h>
+import "C"
+
+import (
+	"context"
+	"fmt"
+
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+
+	xray "savantenvs.local/xrayharness"
+)
+
+func b2s(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+// decode extracts a header string through the real X-Ray propagator and returns
+// the resulting remote SpanContext.
+func decode(header string) trace.SpanContext {
+	carrier := propagation.MapCarrier{"X-Amzn-Trace-Id": header}
+	ctx := xray.Propagator{}.Extract(context.Background(), carrier)
+	return trace.SpanContextFromContext(ctx)
+}
+
+func main() {
+	// Valid, sampled header (propagator_test.go "Valid header - sampled").
+	sc := decode("Root=1-abcdef12-1234567890abcdef12345678;Parent=1234567890abcdef;Sampled=1")
+	fmt.Printf("KAT_VALID=%s\n", b2s(sc.IsValid()))
+	fmt.Printf("KAT_TRACEID=%s\n", sc.TraceID().String())
+	fmt.Printf("KAT_SPANID=%s\n", sc.SpanID().String())
+	fmt.Printf("KAT_SAMPLED=%s\n", b2s(sc.IsSampled()))
+
+	// Same trace, not sampled ("Valid header - not sampled").
+	sc = decode("Root=1-abcdef12-1234567890abcdef12345678;Parent=1234567890abcdef;Sampled=0")
+	fmt.Printf("KAT_SAMPLED0=%s\n", b2s(sc.IsSampled()))
+
+	// Malformed trace ID -> nothing extracted -> invalid ("Malformed TraceID").
+	sc = decode("Root=1-abc-123;Parent=1234567890abcdef;Sampled=1")
+	fmt.Printf("KAT_MALFORMED_VALID=%s\n", b2s(sc.IsValid()))
+
+	// Empty header -> nothing extracted -> invalid ("Empty header").
+	sc = decode("")
+	fmt.Printf("KAT_EMPTY_VALID=%s\n", b2s(sc.IsValid()))
+}
